@@ -5,15 +5,13 @@ declare(strict_types=1);
  * MDRRMO Emergency Reporting API
  * POST /api/incidents/create.php
  *
- * Accepts JSON and multipart/form-data requests.
- * Validates emergency information and GPS coordinates.
- * Inserts the incident into public.emergency_incidents.
- * Creates the PostGIS geometry from longitude and latitude.
+ * Accepts JSON and multipart/form-data.
+ * Stores incident photos in PostgreSQL BYTEA.
+ * Saves the image retrieval URL in photo_url.
  */
 
 header('Content-Type: application/json; charset=utf-8');
 
-// Allow the current Hatchable website and the previous website domain.
 $allowedOrigins = [
     'https://mdrrmo-constituents-aedw.hatchable.site',
     'https://mdrrmo-emergency-uyf0.hatchable.site'
@@ -31,7 +29,7 @@ header('Access-Control-Allow-Headers: Content-Type, Authorization');
 header('Access-Control-Max-Age: 86400');
 
 /**
- * Send a JSON response and stop execution.
+ * Send JSON response.
  */
 function respond(int $status, array $data): never
 {
@@ -45,13 +43,13 @@ function respond(int $status, array $data): never
     exit;
 }
 
-// Handle browser preflight requests.
+// Handle browser preflight.
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(204);
     exit;
 }
 
-// Only POST requests are accepted.
+// Accept POST only.
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     header('Allow: POST, OPTIONS');
 
@@ -61,14 +59,12 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     ]);
 }
 
+$pdo = null;
+
 try {
 
     /*
-     * Load database connection.
-     *
-     * Docker structure:
-     * /var/www/html/api/incidents/create.php
-     * /var/www/src/db_connection.php
+     * Database connection.
      */
     require_once __DIR__ . '/../../../src/db_connection.php';
 
@@ -79,7 +75,16 @@ try {
     }
 
     /*
-     * Read JSON or FormData.
+     * API base URL.
+     * Can be overridden using a Render environment variable.
+     */
+    $apiBaseUrl = rtrim(
+        getenv('API_BASE_URL') ?: 'https://mdrmo-api-bx6u.onrender.com',
+        '/'
+    );
+
+    /*
+     * Read JSON or multipart/form-data.
      */
     $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
 
@@ -115,14 +120,12 @@ try {
     $longitudeRaw = $input['longitude'] ?? null;
     $accuracyRaw = $input['gps_accuracy'] ?? null;
 
-    // Log received values for debugging in Render.
     error_log('Received Content-Type: ' . $contentType);
     error_log('Received Emergency Type: ' . $emergencyType);
+    error_log('Photo received: ' . (isset($_FILES['photo']) ? 'yes' : 'no'));
 
     /*
      * Normalize emergency type.
-     * The website uses "Vehicular Accident".
-     * The database/API uses "Road Accident".
      */
     if ($emergencyType === 'Vehicular Accident') {
         $emergencyType = 'Road Accident';
@@ -227,46 +230,74 @@ try {
     }
 
     /*
-     * Optional photo validation.
-     *
-     * IMPORTANT:
-     * This validates the uploaded photo but does not store it.
-     * Permanent photo storage still needs to be implemented.
+     * Process optional uploaded photo.
      */
-    if (
-        isset($_FILES['photo']) &&
-        $_FILES['photo']['error'] !== UPLOAD_ERR_NO_FILE
-    ) {
+    $photoData = null;
+    $photoMimeType = null;
 
-        if ($_FILES['photo']['error'] !== UPLOAD_ERR_OK) {
-            respond(422, [
-                'success' => false,
-                'message' => 'The photo upload failed. Please try again.'
-            ]);
-        }
+    if (isset($_FILES['photo'])) {
 
-        if ((int)$_FILES['photo']['size'] > 5 * 1024 * 1024) {
-            respond(422, [
-                'success' => false,
-                'message' => 'The photo must not exceed 5 MB.'
-            ]);
-        }
+        $photo = $_FILES['photo'];
 
-        $finfo = new finfo(FILEINFO_MIME_TYPE);
-        $mime = $finfo->file($_FILES['photo']['tmp_name']);
+        if ($photo['error'] !== UPLOAD_ERR_NO_FILE) {
 
-        $allowedMimes = [
-            'image/jpeg',
-            'image/png',
-            'image/webp',
-            'image/gif'
-        ];
+            if ($photo['error'] !== UPLOAD_ERR_OK) {
+                respond(422, [
+                    'success' => false,
+                    'message' => 'The photo upload failed. Please try again.'
+                ]);
+            }
 
-        if (!in_array($mime, $allowedMimes, true)) {
-            respond(422, [
-                'success' => false,
-                'message' => 'Upload a JPEG, PNG, WEBP, or GIF image.'
-            ]);
+            if (
+                (int)$photo['size'] <= 0 ||
+                (int)$photo['size'] > 5 * 1024 * 1024
+            ) {
+                respond(422, [
+                    'success' => false,
+                    'message' => 'The photo must be greater than 0 bytes and must not exceed 5 MB.'
+                ]);
+            }
+
+            if (!is_uploaded_file($photo['tmp_name'])) {
+                respond(422, [
+                    'success' => false,
+                    'message' => 'The uploaded photo is invalid.'
+                ]);
+            }
+
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            $detectedMime = $finfo->file($photo['tmp_name']);
+
+            $allowedMimes = [
+                'image/jpeg',
+                'image/png',
+                'image/webp',
+                'image/gif'
+            ];
+
+            if (!in_array($detectedMime, $allowedMimes, true)) {
+                respond(422, [
+                    'success' => false,
+                    'message' => 'Upload a JPEG, PNG, WEBP, or GIF image.'
+                ]);
+            }
+
+            if (@getimagesize($photo['tmp_name']) === false) {
+                respond(422, [
+                    'success' => false,
+                    'message' => 'The uploaded file is not a valid image.'
+                ]);
+            }
+
+            $photoData = file_get_contents($photo['tmp_name']);
+
+            if ($photoData === false) {
+                throw new RuntimeException(
+                    'Unable to read uploaded photo.'
+                );
+            }
+
+            $photoMimeType = $detectedMime;
         }
     }
 
@@ -276,10 +307,15 @@ try {
     $pdo = getDatabaseConnection();
 
     /*
-     * Insert emergency incident.
+     * Start transaction.
+     */
+    $pdo->beginTransaction();
+
+    /*
+     * Insert incident and actual image data.
      *
-     * geom uses longitude first, then latitude.
-     * photo_url remains NULL until photo storage is connected.
+     * photo_url is initially NULL because we need
+     * the generated incident_id to construct its URL.
      */
     $sql = "
         INSERT INTO public.emergency_incidents (
@@ -293,6 +329,8 @@ try {
             status,
             reported_at,
             updated_at,
+            photo_data,
+            photo_mime_type,
             photo_url
         )
         VALUES (
@@ -309,6 +347,8 @@ try {
             'Reported',
             CURRENT_TIMESTAMP,
             CURRENT_TIMESTAMP,
+            :photo_data,
+            :photo_mime_type,
             NULL
         )
         RETURNING incident_id, reported_at
@@ -316,16 +356,24 @@ try {
 
     $stmt = $pdo->prepare($sql);
 
-    $stmt->execute([
-        ':emergency_type' => $emergencyType,
-        ':description' => $description,
-        ':persons_affected' => $personsAffected,
-        ':latitude' => $latitude,
-        ':longitude' => $longitude,
-        ':gps_accuracy' => $accuracy,
-        ':geom_longitude' => $longitude,
-        ':geom_latitude' => $latitude
-    ]);
+    $stmt->bindValue(':emergency_type', $emergencyType, PDO::PARAM_STR);
+    $stmt->bindValue(':description', $description, PDO::PARAM_STR);
+    $stmt->bindValue(':persons_affected', $personsAffected, PDO::PARAM_INT);
+    $stmt->bindValue(':latitude', $latitude);
+    $stmt->bindValue(':longitude', $longitude);
+    $stmt->bindValue(':gps_accuracy', $accuracy);
+    $stmt->bindValue(':geom_longitude', $longitude);
+    $stmt->bindValue(':geom_latitude', $latitude);
+
+    if ($photoData !== null) {
+        $stmt->bindValue(':photo_data', $photoData, PDO::PARAM_LOB);
+        $stmt->bindValue(':photo_mime_type', $photoMimeType, PDO::PARAM_STR);
+    } else {
+        $stmt->bindValue(':photo_data', null, PDO::PARAM_NULL);
+        $stmt->bindValue(':photo_mime_type', null, PDO::PARAM_NULL);
+    }
+
+    $stmt->execute();
 
     $incident = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -335,19 +383,65 @@ try {
         );
     }
 
+    $incidentId = (int)$incident['incident_id'];
+
+    /*
+     * Generate and save photo URL.
+     *
+     * Only create a URL when an actual photo was uploaded.
+     */
+    $photoUrl = null;
+
+    if ($photoData !== null) {
+
+        $photoUrl = $apiBaseUrl .
+            '/api/incidents/photo.php?id=' . $incidentId;
+
+        $updatePhotoUrl = $pdo->prepare("
+            UPDATE public.emergency_incidents
+            SET photo_url = :photo_url,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE incident_id = :incident_id
+        ");
+
+        $updatePhotoUrl->execute([
+            ':photo_url' => $photoUrl,
+            ':incident_id' => $incidentId
+        ]);
+    }
+
+    /*
+     * Commit incident and photo URL.
+     */
+    $pdo->commit();
+
+    error_log(
+        'Incident saved. ID: ' . $incidentId .
+        '; Photo saved: ' . ($photoData !== null ? 'yes' : 'no') .
+        '; Photo URL: ' . ($photoUrl ?? 'none')
+    );
+
     /*
      * Successful response.
      */
     respond(201, [
         'success' => true,
         'message' => 'Emergency report submitted successfully.',
-        'incident_id' => (int)$incident['incident_id'],
-        'reported_at' => $incident['reported_at']
+        'incident_id' => $incidentId,
+        'reported_at' => $incident['reported_at'],
+        'photo_uploaded' => $photoData !== null,
+        'photo_url' => $photoUrl
     ]);
 
 } catch (Throwable $e) {
 
-    // Detailed errors are recorded in Render logs.
+    if (
+        $pdo instanceof PDO &&
+        $pdo->inTransaction()
+    ) {
+        $pdo->rollBack();
+    }
+
     error_log(
         'MDRRMO create incident API error: ' .
         get_class($e) . ': ' . $e->getMessage()
